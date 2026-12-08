@@ -1,8 +1,8 @@
 (() => {
   'use strict';
 
-  if (window.__ZGM_SIMPLE_V1_18__) return;
-  window.__ZGM_SIMPLE_V1_18__ = true;
+  if (window.__ZGM_SIMPLE_V1_19__) return;
+  window.__ZGM_SIMPLE_V1_19__ = true;
 
   const host = String(location.hostname || '').toLowerCase();
   const parentSite = /(^|\.)zeta-ai\.io$/.test(host) && window === window.top;
@@ -10,7 +10,7 @@
 
   if (!parentSite && !frameSite) return;
 
-  const CHANNEL = 'zgm.simple.v1.18';
+  const CHANNEL = 'zgm.simple.v1.19';
   const BASE = 'zgm-simple-v1-';
   const ROOM_KEY = BASE + 'rooms';
   const FOLDER_KEY = BASE + 'folders';
@@ -183,21 +183,6 @@
 
     db.set(ZETA_BINDING_KEY, next);
     return true;
-  }
-
-  function applyCurrentZetaRoomBinding() {
-    const folderId = boundFolderIdForCurrentZetaRoom();
-
-    if (
-      folderId &&
-      folders().some(folder => folder.id === folderId)
-    ) {
-      selectedFolderId = folderId;
-      roomId = '';
-      return folderId;
-    }
-
-    return '';
   }
 
   function rooms() {
@@ -1088,6 +1073,23 @@
     let requestedTurns = 10;
     let confirmedPrompt = '';
     let waitingForFrame = false;
+
+    // This function must live inside the parent block because it updates
+    // parent-only UI state (selectedFolderId / roomId).
+    function applyCurrentZetaRoomBinding() {
+      const folderId = boundFolderIdForCurrentZetaRoom();
+
+      if (
+        folderId &&
+        folders().some(folder => folder.id === folderId)
+      ) {
+        selectedFolderId = folderId;
+        roomId = '';
+        return folderId;
+      }
+
+      return '';
+    }
 
     const iframeOrigin = 'https://frame.pingpong.ai';
 
