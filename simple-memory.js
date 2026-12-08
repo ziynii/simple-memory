@@ -1,8 +1,8 @@
 (() => {
   'use strict';
 
-  if (window.__ZGM_SIMPLE_V1_13__) return;
-  window.__ZGM_SIMPLE_V1_13__ = true;
+  if (window.__ZGM_SIMPLE_V1_17__) return;
+  window.__ZGM_SIMPLE_V1_17__ = true;
 
   const host = String(location.hostname || '').toLowerCase();
   const parentSite = /(^|\.)zeta-ai\.io$/.test(host) && window === window.top;
@@ -10,10 +10,11 @@
 
   if (!parentSite && !frameSite) return;
 
-  const CHANNEL = 'zgm.simple.v1.13';
+  const CHANNEL = 'zgm.simple.v1.17';
   const BASE = 'zgm-simple-v1-';
   const ROOM_KEY = BASE + 'rooms';
   const FOLDER_KEY = BASE + 'folders';
+  const ZETA_BINDING_KEY = BASE + 'zeta-room-bindings';
   const TRIGGER_POSITION_KEY = BASE + 'trigger-position';
   const MAX_TURNS = 50;
   const MAX_MESSAGES = MAX_TURNS * 2;
@@ -97,9 +98,113 @@
       }));
   }
 
+  function normalizeZetaRoomURL(value) {
+    try {
+      const url = new URL(clean(value), location.href);
+      const hostname = String(url.hostname || '').toLowerCase();
+
+      if (
+        hostname !== 'zeta-ai.io' &&
+        !hostname.endsWith('.zeta-ai.io')
+      ) return '';
+
+      url.hash = '';
+
+      // query는 방 식별에 쓰일 가능성이 있으므로 유지한다.
+      // 단순한 마지막 / 만 정리한다.
+      if (url.pathname.length > 1) {
+        url.pathname = url.pathname.replace(/\/+$/, '');
+      }
+
+      return `${url.origin}${url.pathname}${url.search}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function currentZetaRoomKey() {
+    if (!parentSite) return '';
+    return normalizeZetaRoomURL(location.href);
+  }
+
+  function zetaBindings() {
+    const raw = db.get(ZETA_BINDING_KEY, []);
+    if (!Array.isArray(raw)) return [];
+
+    const validFolderIds = new Set(folders().map(folder => folder.id));
+    const seen = new Set();
+    const result = [];
+
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+
+      const zetaUrl = normalizeZetaRoomURL(item.zetaUrl);
+      const folderId = clean(item.folderId);
+
+      if (!zetaUrl || !folderId || !validFolderIds.has(folderId)) continue;
+      if (seen.has(zetaUrl)) continue;
+
+      seen.add(zetaUrl);
+      result.push({ zetaUrl, folderId });
+    }
+
+    return result;
+  }
+
+  function boundFolderIdForCurrentZetaRoom() {
+    const key = currentZetaRoomKey();
+    if (!key) return '';
+
+    return zetaBindings().find(item => item.zetaUrl === key)?.folderId || '';
+  }
+
+  function bindCurrentZetaRoomToFolder(folderId) {
+    const key = currentZetaRoomKey();
+    if (!key) return false;
+
+    const validFolder = folders().some(folder => folder.id === folderId);
+    if (!validFolder) return false;
+
+    const next = zetaBindings().filter(item => item.zetaUrl !== key);
+    next.push({ zetaUrl: key, folderId });
+
+    db.set(ZETA_BINDING_KEY, next);
+    return true;
+  }
+
+  function unbindCurrentZetaRoom() {
+    const key = currentZetaRoomKey();
+    if (!key) return false;
+
+    const before = zetaBindings();
+    const next = before.filter(item => item.zetaUrl !== key);
+
+    if (next.length === before.length) return false;
+
+    db.set(ZETA_BINDING_KEY, next);
+    return true;
+  }
+
+  function applyCurrentZetaRoomBinding() {
+    const folderId = boundFolderIdForCurrentZetaRoom();
+
+    if (
+      folderId &&
+      folders().some(folder => folder.id === folderId)
+    ) {
+      selectedFolderId = folderId;
+      roomId = '';
+      return folderId;
+    }
+
+    return '';
+  }
+
   function rooms() {
     const list = db.get(ROOM_KEY, []);
     if (!Array.isArray(list)) return [];
+
+    const allowedPurposes = new Set(['common', 'narrator', 'profile', 'lorebook']);
 
     return list
       .filter(item => item && clean(item.name) && validURL(item.url))
@@ -107,8 +212,150 @@
         id: String(item.id),
         name: clean(item.name),
         url: validURL(item.url),
-        folderId: item.folderId ? String(item.folderId) : ''
+        folderId: item.folderId ? String(item.folderId) : '',
+        purpose: allowedPurposes.has(String(item.purpose || ''))
+          ? String(item.purpose)
+          : ''
       }));
+  }
+
+  function roomPurposeLabel(value) {
+    return {
+      common: '공통',
+      narrator: '나레이션',
+      profile: '유저 프로필',
+      lorebook: '로어북'
+    }[value] || '';
+  }
+
+  function exportSettingsJSON() {
+    const payload = {
+      format: 'simple-memory-settings',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      folders: folders(),
+      rooms: rooms(),
+      zetaBindings: zetaBindings()
+    };
+
+    const blob = new Blob(
+      [JSON.stringify(payload, null, 2)],
+      { type: 'application/json;charset=utf-8' }
+    );
+
+    const href = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 10);
+
+    anchor.href = href;
+    anchor.download = `simple-memory-settings-${stamp}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+
+    setTimeout(() => URL.revokeObjectURL(href), 1500);
+  }
+
+  function normalizeImportedSettings(data) {
+    if (!data || typeof data !== 'object') {
+      throw new Error('JSON 형식이 올바르지 않아.');
+    }
+
+    const rawFolders = Array.isArray(data.folders) ? data.folders : [];
+    const rawRooms = Array.isArray(data.rooms) ? data.rooms : [];
+    const rawBindings = Array.isArray(data.zetaBindings) ? data.zetaBindings : [];
+
+    if (
+      rawFolders.length > 500 ||
+      rawRooms.length > 2000 ||
+      rawBindings.length > 5000
+    ) {
+      throw new Error('가져올 설정의 항목 수가 너무 많아.');
+    }
+
+    const folderList = [];
+    const usedFolderIds = new Set();
+
+    for (const item of rawFolders) {
+      if (!item || typeof item !== 'object') continue;
+
+      const name = clean(item.name).slice(0, 40);
+      if (!name) continue;
+
+      let id = clean(item.id);
+      if (!id || usedFolderIds.has(id)) {
+        id = `folder_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      }
+
+      usedFolderIds.add(id);
+      folderList.push({ id, name });
+    }
+
+    const validFolderIds = new Set(folderList.map(folder => folder.id));
+    const allowedPurposes = new Set(['', 'common', 'narrator', 'profile', 'lorebook']);
+    const roomList = [];
+    const usedRoomIds = new Set();
+    const purposeSlots = new Set();
+
+    for (const item of rawRooms) {
+      if (!item || typeof item !== 'object') continue;
+
+      const name = clean(item.name).slice(0, 50);
+      const url = validURL(item.url);
+      if (!name || !url) continue;
+
+      let id = clean(item.id);
+      if (!id || usedRoomIds.has(id)) {
+        id = `room_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      }
+
+      const folderId =
+        item.folderId && validFolderIds.has(String(item.folderId))
+          ? String(item.folderId)
+          : '';
+
+      const purpose = allowedPurposes.has(String(item.purpose || ''))
+        ? String(item.purpose || '')
+        : '';
+
+      // 같은 폴더 안에서는 공통/나레/프로필/로어북 각각 1개만 유지한다.
+      if (folderId && purpose) {
+        const slot = `${folderId}::${purpose}`;
+        if (purposeSlots.has(slot)) continue;
+        purposeSlots.add(slot);
+      }
+
+      usedRoomIds.add(id);
+      roomList.push({
+        id,
+        name,
+        url,
+        folderId,
+        purpose
+      });
+    }
+
+    const bindingList = [];
+    const usedZetaUrls = new Set();
+
+    for (const item of rawBindings) {
+      if (!item || typeof item !== 'object') continue;
+
+      const zetaUrl = normalizeZetaRoomURL(item.zetaUrl);
+      const folderId = clean(item.folderId);
+
+      if (!zetaUrl || !validFolderIds.has(folderId)) continue;
+      if (usedZetaUrls.has(zetaUrl)) continue;
+
+      usedZetaUrls.add(zetaUrl);
+      bindingList.push({ zetaUrl, folderId });
+    }
+
+    return {
+      folders: folderList,
+      rooms: roomList,
+      zetaBindings: bindingList
+    };
   }
 
   const css = `
@@ -837,6 +1084,7 @@
     let purpose = 'narrator';
     let scope = 'withHistory';
     let roomId = '';
+    let selectedFolderId = '';
     let requestedTurns = 10;
     let confirmedPrompt = '';
     let waitingForFrame = false;
@@ -1274,7 +1522,59 @@ ${dialogueText()}
             const count = roomListForFolders.filter(room => room.folderId === folder.id).length;
             create('span', head, `${count}개`, 'font-size:11px;color:#888');
 
+            const currentBindingFolderId = boundFolderIdForCurrentZetaRoom();
+            const isCurrentRoomBoundHere = currentBindingFolderId === folder.id;
+
+            if (isCurrentRoomBoundHere) {
+              create(
+                'div',
+                card,
+                '✓ 현재 제타방과 연결됨',
+                'font-size:11px;color:#7666d9;margin-top:6px;font-weight:700'
+              );
+            }
+
             const row = buttons(card);
+
+            if (isCurrentRoomBoundHere) {
+              btn(row, '현재 방 연결 해제', () => {
+                if (!unbindCurrentZetaRoom()) {
+                  toast('현재 제타방 연결 정보를 찾지 못했어.');
+                  return;
+                }
+
+                if (selectedFolderId === folder.id) {
+                  selectedFolderId = '';
+                  roomId = '';
+                }
+
+                show('settings');
+                toast('현재 제타방의 폴더 연결을 해제했어.');
+              });
+            } else {
+              btn(row, '현재 제타방 연결', () => {
+                const previousFolderId = boundFolderIdForCurrentZetaRoom();
+                const previousFolder = folders().find(item => item.id === previousFolderId);
+
+                if (
+                  previousFolder &&
+                  !confirm(
+                    `현재 제타방은 “${previousFolder.name}” 폴더에 연결되어 있어.\n“${folder.name}” 폴더로 옮길까?`
+                  )
+                ) return;
+
+                if (!bindCurrentZetaRoomToFolder(folder.id)) {
+                  toast('현재 제타방을 연결하지 못했어.');
+                  return;
+                }
+
+                selectedFolderId = folder.id;
+                roomId = '';
+
+                show('settings');
+                toast(`현재 제타방을 “${folder.name}” 폴더에 연결했어.`);
+              });
+            }
 
             btn(row, '이름 변경', () => {
               const next = clean(prompt('새 폴더 이름을 입력해 줘.', folder.name) || '');
@@ -1305,6 +1605,16 @@ ${dialogueText()}
                 )
               );
 
+              db.set(
+                ZETA_BINDING_KEY,
+                zetaBindings().filter(binding => binding.folderId !== folder.id)
+              );
+
+              if (selectedFolderId === folder.id) {
+                selectedFolderId = '';
+                roomId = '';
+              }
+
               show('settings');
               toast('폴더만 삭제하고 안의 채팅방은 유지했어.');
             });
@@ -1317,6 +1627,15 @@ ${dialogueText()}
             'font-size:12px;color:#777;margin-top:7px'
           );
         }
+
+        create(
+          'div',
+          body,
+          boundFolderIdForCurrentZetaRoom()
+            ? `현재 제타방은 “${folders().find(folder => folder.id === boundFolderIdForCurrentZetaRoom())?.name || '폴더'}”에 자동 연결되어 있어.`
+            : '원하는 폴더에서 “현재 제타방 연결”을 누르면 다음부터 이 방에서 폴더가 자동 선택돼.',
+          'font-size:11px;color:#777;margin:8px 0 2px'
+        );
 
         // ------------------------------
         // 채팅방 저장 / 수정
@@ -1333,6 +1652,27 @@ ${dialogueText()}
           const option = create('option', folderSelect, folder.name);
           option.value = folder.id;
         });
+
+        label(body, '용도');
+        const purposeSelect = create('select', body);
+
+        [
+          ['', '자동 연결 없음'],
+          ['common', '공통 · 모든 용도'],
+          ['narrator', '나레이션'],
+          ['profile', '유저 프로필'],
+          ['lorebook', '로어북']
+        ].forEach(([value, title]) => {
+          const option = create('option', purposeSelect, title);
+          option.value = value;
+        });
+
+        create(
+          'div',
+          body,
+          '공통은 모든 용도에서 사용할 수 있어. 같은 폴더에는 공통/나레/프로필/로어북을 각각 한 개씩 연결할 수 있어.',
+          'font-size:11px;color:#888;margin-top:5px'
+        );
 
         label(body, 'GPT 채팅방 주소');
         const url = field(body, 'https://chatgpt.com/c/...');
@@ -1355,13 +1695,40 @@ ${dialogueText()}
             const roomName = clean(name.value);
             const roomUrl = validURL(url.value);
             const targetFolderId = folderSelect.value || '';
+            const targetPurpose = purposeSelect.value || '';
 
             if (!roomName || roomName.length > 50 || !roomUrl) {
               toast('별칭과 GPT 개별 채팅 주소를 확인해 줘.');
               return;
             }
 
+            if (targetFolderId && !targetPurpose) {
+              toast('폴더에 넣는 채팅방은 용도도 함께 선택해 줘.');
+              return;
+            }
+
             const list = rooms();
+
+            if (
+              targetFolderId &&
+              targetPurpose &&
+              list.some(
+                room =>
+                  room.id !== editing &&
+                  room.folderId === targetFolderId &&
+                  room.purpose === targetPurpose
+              )
+            ) {
+              const purposeName = {
+                common: '공통',
+                narrator: '나레이션',
+                profile: '유저 프로필',
+                lorebook: '로어북'
+              }[targetPurpose] || '해당 용도';
+
+              toast(`이 폴더에는 이미 ${purposeName}용 채팅방이 있어.`);
+              return;
+            }
 
             if (editing) {
               const target = list.find(item => item.id === editing);
@@ -1370,17 +1737,20 @@ ${dialogueText()}
                 target.name = roomName;
                 target.url = roomUrl;
                 target.folderId = targetFolderId;
+                target.purpose = targetPurpose;
               }
             } else {
               const entry = {
                 id: `${Date.now()}_${Math.random().toString(36).slice(2)}`,
                 name: roomName,
                 url: roomUrl,
-                folderId: targetFolderId
+                folderId: targetFolderId,
+                purpose: targetPurpose
               };
 
               list.push(entry);
               roomId = entry.id;
+              selectedFolderId = entry.folderId || '';
             }
 
             db.set(ROOM_KEY, list);
@@ -1395,6 +1765,7 @@ ${dialogueText()}
           name.value = '';
           url.value = '';
           folderSelect.value = '';
+          purposeSelect.value = '';
         });
 
         label(body, '저장된 GPT 채팅방');
@@ -1420,6 +1791,23 @@ ${dialogueText()}
           }
 
           create('strong', box, room.name);
+
+          if (room.purpose) {
+            const purposeName = {
+              common: '🔗 공통 · 모든 용도',
+              narrator: '📝 나레이션',
+              profile: '👤 유저 프로필',
+              lorebook: '📚 로어북'
+            }[room.purpose];
+
+            create(
+              'div',
+              box,
+              purposeName,
+              'font-size:11px;color:#7666d9;margin-top:3px;font-weight:700'
+            );
+          }
+
           create(
             'div',
             box,
@@ -1434,6 +1822,7 @@ ${dialogueText()}
             name.value = room.name;
             url.value = room.url;
             folderSelect.value = room.folderId || '';
+            purposeSelect.value = room.purpose || '';
             name.focus();
           });
 
@@ -1459,117 +1848,229 @@ ${dialogueText()}
           list.filter(room => room.folderId === folder.id).forEach(renderRoomCard);
         });
 
+        // ------------------------------
+        // 설정 백업 / 복원
+        // ------------------------------
+        label(body, '설정 백업');
+
+        create(
+          'div',
+          body,
+          '폴더, GPT 채팅방 설정, 제타방↔폴더 연결 정보만 JSON으로 저장해. 대화 내용은 포함하지 않아.',
+          'font-size:11px;color:#777;margin-top:-2px;margin-bottom:7px'
+        );
+
+        const backupRow = buttons(body);
+
+        btn(
+          backupRow,
+          'JSON 내보내기',
+          () => {
+            exportSettingsJSON();
+            toast('설정 JSON을 내보냈어.');
+          }
+        );
+
+        btn(
+          backupRow,
+          'JSON 가져오기',
+          () => {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.json,application/json';
+            input.style.display = 'none';
+
+            input.onchange = async () => {
+              const file = input.files?.[0];
+              input.remove();
+              if (!file) return;
+
+              try {
+                const raw = await file.text();
+                const parsed = JSON.parse(raw);
+                const normalized = normalizeImportedSettings(parsed);
+
+                const ok = confirm(
+                  `폴더 ${normalized.folders.length}개, 채팅방 ${normalized.rooms.length}개, 제타방 연결 ${normalized.zetaBindings.length}개를 가져올까?\n현재 저장된 설정은 이 내용으로 교체돼.`
+                );
+
+                if (!ok) return;
+
+                db.set(FOLDER_KEY, normalized.folders);
+                db.set(ROOM_KEY, normalized.rooms);
+                db.set(ZETA_BINDING_KEY, normalized.zetaBindings);
+
+                selectedFolderId = '';
+                roomId = '';
+                applyCurrentZetaRoomBinding();
+
+                show('settings');
+                toast('JSON 설정을 가져왔어.');
+              } catch (error) {
+                toast(
+                  error instanceof Error
+                    ? `JSON 가져오기 실패: ${error.message}`
+                    : 'JSON 가져오기에 실패했어.'
+                );
+              }
+            };
+
+            document.body.appendChild(input);
+            input.click();
+          }
+        );
+
         return;
       }
 
       const list = rooms();
       const folderList = folders();
       const folderMap = new Map(folderList.map(folder => [folder.id, folder]));
+      const currentBoundFolderId = boundFolderIdForCurrentZetaRoom();
 
-      label(body, 'GPT 채팅방');
+      const statusSummary = create(
+        'div',
+        body,
+        '',
+        'margin:2px 0 14px;padding:10px 12px;border-radius:11px;background:#f5f2ff;color:#5f5870;font-size:12px;line-height:1.5;font-weight:700;overflow-wrap:anywhere'
+      );
 
-      const pickerWrap = create('div', body);
-      pickerWrap.className = 'zgm-room-picker-wrap';
-
-      const pickerButton = create('button', pickerWrap);
-      pickerButton.type = 'button';
-      pickerButton.className = 'zgm-room-picker-button';
-
-      const pickerLabel = create('span', pickerButton);
-      const pickerArrow = create('span', pickerButton, '⌄', 'color:#888;font-size:14px');
-
-      const selectedRoom = list.find(room => room.id === roomId);
-      pickerLabel.textContent = selectedRoom ? selectedRoom.name : '채팅방 선택';
-
-      let pickerPanel = null;
-
-      function closePicker() {
-        pickerPanel?.remove();
-        pickerPanel = null;
-        pickerArrow.textContent = '⌄';
+      // 이미 선택된 방이 있으면 그 방의 폴더를 기본값으로 이어간다.
+      if (!selectedFolderId && roomId) {
+        const currentRoom = list.find(room => room.id === roomId);
+        if (currentRoom?.folderId) selectedFolderId = currentRoom.folderId;
       }
 
-      function chooseRoom(room) {
-        roomId = room.id;
-        pickerLabel.textContent = room.name;
-        closePicker();
+      label(body, '폴더');
+
+      const mainFolderSelect = create('select', body);
+      const emptyFolderOption = create('option', mainFolderSelect, '폴더 선택');
+      emptyFolderOption.value = '';
+
+      folderList.forEach(folder => {
+        const suffix = folder.id === currentBoundFolderId ? ' · 현재 방' : '';
+        const option = create('option', mainFolderSelect, `📁 ${folder.name}${suffix}`);
+        option.value = folder.id;
+      });
+
+      if (folderList.some(folder => folder.id === selectedFolderId)) {
+        mainFolderSelect.value = selectedFolderId;
       }
 
-      function renderPickerFolder(folder) {
-        if (!pickerPanel) return;
-        pickerPanel.replaceChildren();
+      function purposeName(value) {
+        return roomPurposeLabel(value);
+      }
 
-        const back = create('button', pickerPanel);
-        back.type = 'button';
-        create('span', back, '← 폴더 목록');
-        back.onclick = () => renderPickerRoot();
-
-        const inside = list.filter(room => room.folderId === folder.id);
-
-        if (!inside.length) {
-          create(
-            'div',
-            pickerPanel,
-            '이 폴더에는 저장된 채팅방이 없어.',
-            'padding:12px;color:#888;font-size:12px'
-          );
-          return;
+      function resolveLinkedRoom() {
+        if (!selectedFolderId) {
+          roomId = '';
+          return null;
         }
 
-        inside.forEach(room => {
-          const item = create('button', pickerPanel);
-          item.type = 'button';
-          create('span', item, room.name);
-          if (room.id === roomId) create('span', item, '✓', 'color:#777');
-          item.onclick = () => chooseRoom(room);
-        });
+        const exact = list.find(
+          room =>
+            room.folderId === selectedFolderId &&
+            room.purpose === purpose
+        );
+
+        const common = list.find(
+          room =>
+            room.folderId === selectedFolderId &&
+            room.purpose === 'common'
+        );
+
+        // 전용방이 있으면 전용방 우선, 없으면 공통방을 fallback으로 사용한다.
+        const room = exact || common || null;
+        roomId = room ? room.id : '';
+        return room;
       }
 
-      function renderPickerRoot() {
-        if (!pickerPanel) return;
-        pickerPanel.replaceChildren();
+      function updateStatusSummary() {
+        const folder = folderMap.get(selectedFolderId);
+        const linked = resolveLinkedRoom();
 
-        if (!list.length) {
-          create(
-            'div',
-            pickerPanel,
-            '설정에서 GPT 채팅방을 먼저 저장해 줘.',
-            'padding:12px;color:#888;font-size:12px'
-          );
-          return;
-        }
+        const purposeIcon = {
+          narrator: '📝',
+          profile: '👤',
+          lorebook: '📚'
+        }[purpose] || '•';
 
-        const ungrouped = list.filter(room => !room.folderId || !folderMap.has(room.folderId));
+        const folderText = folder ? `📁 ${folder.name}` : '📁 폴더 미선택';
+        const purposeText = `${purposeIcon} ${purposeName(purpose) || '용도 미선택'}`;
+        const turnsText = `💬 ${requestedTurns}턴`;
+        const roomText = linked
+          ? `🔗 ${linked.name}${linked.purpose === 'common' ? ' · 공통' : ''}`
+          : '🔗 연결방 없음';
 
-        ungrouped.forEach(room => {
-          const item = create('button', pickerPanel);
-          item.type = 'button';
-          create('span', item, room.name);
-          if (room.id === roomId) create('span', item, '✓', 'color:#777');
-          item.onclick = () => chooseRoom(room);
-        });
-
-        folderList.forEach(folder => {
-          const count = list.filter(room => room.folderId === folder.id).length;
-          const item = create('button', pickerPanel);
-          item.type = 'button';
-          create('span', item, `📁 ${folder.name}`);
-          create('span', item, `${count}개  ›`, 'color:#888;font-size:11px');
-          item.onclick = () => renderPickerFolder(folder);
-        });
+        statusSummary.textContent =
+          `${folderText} · ${purposeText} · ${turnsText} · ${roomText}`;
       }
 
-      pickerButton.onclick = () => {
-        if (pickerPanel) {
-          closePicker();
-          return;
-        }
-
-        pickerPanel = create('div', pickerWrap);
-        pickerPanel.className = 'zgm-room-picker-panel';
-        pickerArrow.textContent = '⌃';
-        renderPickerRoot();
+      mainFolderSelect.onchange = () => {
+        selectedFolderId = mainFolderSelect.value || '';
+        resolveLinkedRoom();
+        confirmedPrompt = '';
+        show('main');
       };
+
+      label(body, '사용 용도');
+
+      radio(
+        body,
+        '나레이션',
+        'zgm-simple-purpose',
+        'narrator',
+        purpose === 'narrator',
+        value => {
+          purpose = value;
+          resolveLinkedRoom();
+        }
+      );
+
+      radio(
+        body,
+        '유저 프로필',
+        'zgm-simple-purpose',
+        'profile',
+        purpose === 'profile',
+        value => {
+          purpose = value;
+          resolveLinkedRoom();
+        }
+      );
+
+      radio(
+        body,
+        '로어북',
+        'zgm-simple-purpose',
+        'lorebook',
+        purpose === 'lorebook',
+        value => {
+          purpose = value;
+          resolveLinkedRoom();
+        }
+      );
+
+      const linkedRoom = resolveLinkedRoom();
+      updateStatusSummary();
+
+      const usingCommonRoom =
+        linkedRoom &&
+        linkedRoom.purpose === 'common' &&
+        purpose !== 'common';
+
+      create(
+        'div',
+        body,
+        linkedRoom
+          ? `연결된 방 · ${linkedRoom.name}${usingCommonRoom ? ' · 공통' : ''}`
+          : selectedFolderId
+            ? `${purposeName(purpose)}용 또는 공통으로 연결된 방이 없어. 설정에서 지정해 줘.`
+            : '폴더를 선택하면 용도에 맞는 채팅방이 자동으로 연결돼.',
+        linkedRoom
+          ? 'margin-top:8px;padding:9px 11px;border-radius:9px;background:#f3f0ff;color:#6656c7;font-size:12px;font-weight:700'
+          : 'margin-top:8px;padding:9px 11px;border-radius:9px;background:#f3f3f3;color:#777;font-size:12px'
+      );
 
       label(body, '최근 대화 가져오기');
 
@@ -1590,6 +2091,15 @@ ${dialogueText()}
       turnInput.value = String(requestedTurns);
       turnInput.style.cssText =
         'width:90px;flex:none;padding:10px;border:1px solid #ccc;border-radius:9px;background:#fff;color:#222;font:13px/1.45 system-ui';
+
+      turnInput.oninput = () => {
+        const value = Number.parseInt(turnInput.value, 10);
+
+        if (Number.isFinite(value) && value >= 1 && value <= MAX_TURNS) {
+          requestedTurns = value;
+          updateStatusSummary();
+        }
+      };
 
       const fetchButton = btn(
         fetchRow,
@@ -1641,42 +2151,7 @@ ${dialogueText()}
         preview.style.overflowY = 'auto';
       }
 
-      label(body, '옵션 1 · 사용 용도');
-
-      radio(
-        body,
-        '나레이션 덮어씌우기 용도',
-        'zgm-simple-purpose',
-        'narrator',
-        purpose === 'narrator',
-        value => {
-          purpose = value;
-        }
-      );
-
-      radio(
-        body,
-        '유저 프로필에 넣는 용도',
-        'zgm-simple-purpose',
-        'profile',
-        purpose === 'profile',
-        value => {
-          purpose = value;
-        }
-      );
-
-      radio(
-        body,
-        '로어북 용도 (키워드 발동)',
-        'zgm-simple-purpose',
-        'lorebook',
-        purpose === 'lorebook',
-        value => {
-          purpose = value;
-        }
-      );
-
-      label(body, '옵션 2 · 정리 범위');
+      label(body, '정리 범위');
 
       radio(
         body,
@@ -1764,7 +2239,7 @@ ${dialogueText()}
           const targetRoom = list.find(room => room.id === roomId);
 
           if (!targetRoom) {
-            toast('이동할 GPT 채팅방을 먼저 선택해 줘.');
+            toast('선택한 폴더에 해당 용도나 공통으로 연결된 GPT 채팅방이 없어.');
             return;
           }
 
@@ -1924,9 +2399,7 @@ ${dialogueText()}
         if (
           !dragging ||
           (event.pointerId != null && event.pointerId !== pointerId)
-        ) return false;
-
-        const didMove = moved;
+        ) return;
 
         dragging = false;
         button.style.cursor = 'grab';
@@ -1937,42 +2410,18 @@ ${dialogueText()}
 
         pointerId = null;
 
-        if (didMove) {
+        if (moved) {
           blockClick = true;
           saveTriggerPosition(button);
 
           setTimeout(() => {
             blockClick = false;
-            moved = false;
           }, 0);
-
-          return false;
         }
-
-        moved = false;
-        return true;
       };
 
-      button.addEventListener('pointerup', event => {
-        // Clean Cozy 도구폴더는 드래그형 플로팅 버튼을
-        // pointerdown → pointerup 방식으로 실행한다.
-        // 실제 드래그가 아니었던 pointer tap이면 여기서도 모달을 열어
-        // 원래 버튼 클릭과 도구폴더 실행을 둘 다 지원한다.
-        if (!finish(event)) return;
-
-        blockClick = true;
-        show('main');
-
-        // 실제 손가락/마우스 탭은 pointerup 뒤 click도 발생하므로
-        // 바로 뒤따르는 click 한 번만 막아 모달 중복 생성을 방지한다.
-        setTimeout(() => {
-          blockClick = false;
-        }, 0);
-      });
-
-      button.addEventListener('pointercancel', event => {
-        finish(event);
-      });
+      button.addEventListener('pointerup', finish);
+      button.addEventListener('pointercancel', finish);
 
       button.addEventListener('click', event => {
         if (blockClick || moved) {
@@ -1982,7 +2431,7 @@ ${dialogueText()}
           return;
         }
 
-        // 키보드 activation / HTMLElement.click()도 기존처럼 지원한다.
+        applyCurrentZetaRoomBinding();
         show('main');
       });
 
