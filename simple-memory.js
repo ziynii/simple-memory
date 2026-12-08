@@ -1,8 +1,8 @@
 (() => {
   'use strict';
 
-  if (window.__ZGM_SIMPLE_V1_17__) return;
-  window.__ZGM_SIMPLE_V1_17__ = true;
+  if (window.__ZGM_SIMPLE_V1_18__) return;
+  window.__ZGM_SIMPLE_V1_18__ = true;
 
   const host = String(location.hostname || '').toLowerCase();
   const parentSite = /(^|\.)zeta-ai\.io$/.test(host) && window === window.top;
@@ -10,7 +10,7 @@
 
   if (!parentSite && !frameSite) return;
 
-  const CHANNEL = 'zgm.simple.v1.17';
+  const CHANNEL = 'zgm.simple.v1.18';
   const BASE = 'zgm-simple-v1-';
   const ROOM_KEY = BASE + 'rooms';
   const FOLDER_KEY = BASE + 'folders';
@@ -2345,8 +2345,18 @@ ${dialogueText()}
       let startLeft = 0;
       let startTop = 0;
       let blockClick = false;
+      let pointerTapFallbackTimer = 0;
+
+      const openSimpleMemory = () => {
+        applyCurrentZetaRoomBinding();
+        show('main');
+      };
 
       button.addEventListener('pointerdown', event => {
+        if (pointerTapFallbackTimer) {
+          clearTimeout(pointerTapFallbackTimer);
+          pointerTapFallbackTimer = 0;
+        }
         if (event.button != null && event.button !== 0) return;
 
         const rect = button.getBoundingClientRect();
@@ -2417,13 +2427,38 @@ ${dialogueText()}
           setTimeout(() => {
             blockClick = false;
           }, 0);
+          return;
+        }
+
+        // 정상적인 손가락/마우스 탭은 pointerup 직후 브라우저가 click을 발생시킨다.
+        // 도구함처럼 합성 pointerdown → pointerup만 전달하는 경우에는 click이 생기지
+        // 않으므로, 아주 짧게 기다린 뒤 click이 없을 때만 직접 연다.
+        if (event.type === 'pointerup') {
+          if (pointerTapFallbackTimer) clearTimeout(pointerTapFallbackTimer);
+
+          pointerTapFallbackTimer = setTimeout(() => {
+            pointerTapFallbackTimer = 0;
+            if (moved || blockClick) return;
+            openSimpleMemory();
+          }, 60);
         }
       };
 
       button.addEventListener('pointerup', finish);
-      button.addEventListener('pointercancel', finish);
+      button.addEventListener('pointercancel', event => {
+        if (pointerTapFallbackTimer) {
+          clearTimeout(pointerTapFallbackTimer);
+          pointerTapFallbackTimer = 0;
+        }
+        finish(event);
+      });
 
       button.addEventListener('click', event => {
+        if (pointerTapFallbackTimer) {
+          clearTimeout(pointerTapFallbackTimer);
+          pointerTapFallbackTimer = 0;
+        }
+
         if (blockClick || moved) {
           event.preventDefault();
           event.stopPropagation();
@@ -2431,8 +2466,7 @@ ${dialogueText()}
           return;
         }
 
-        applyCurrentZetaRoomBinding();
-        show('main');
+        openSimpleMemory();
       });
 
       window.addEventListener('resize', () => {
